@@ -24,8 +24,9 @@ window.addEventListener('error',function(e){
 <script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"></script>
 <script>
 const SUPABASE_URL = "https://odkuymrdtzolkbpzkord.supabase.co";
-const SUPABASE_KEY = "sb_publishable_Kbg54aHzEVPSSqpcghHAGg_-xCUTOTN"; 
+const SUPABASE_KEY = "PEGA_AQUI_TU_CLAVE_PUBLICABLE_NUEVA";
 const sb = (window.supabase && window.supabase.createClient) ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+window.sbClient = sb;
 </script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
@@ -83,22 +84,34 @@ img,svg{max-width:100%}
 </head>
 <body class="locked">
 <div id="loginScreen"><div class="loginCard">
-<h2>Lubricantes</h2><p>Ingresa tu contraseña para continuar</p>
-<form id="loginForm"><input id="loginPassword" type="password" autocomplete="current-password" placeholder="Contraseña" required>
-<button class="btn" type="submit" style="width:100%;margin-top:12px">Ingresar</button></form>
+<h2>Lubricantes</h2><p>Inicia sesión con tu usuario de Supabase</p>
+<form id="loginForm"><input id="loginEmail" type="email" autocomplete="username" placeholder="Correo electrónico" required>
+<input id="loginPassword" type="password" autocomplete="current-password" placeholder="Contraseña de Supabase" required>
+<button class="btn" id="loginButton" type="submit" style="width:100%;margin-top:12px">Ingresar</button></form>
 <div id="loginError" role="alert"></div></div></div>
 <script>
 (function(){
- var form=document.getElementById('loginForm'),field=document.getElementById('loginPassword');
- form.addEventListener('submit',function(e){e.preventDefault();
-  if(field.value==='28'){document.body.classList.remove('locked');document.getElementById('loginScreen').remove();}
-  else{document.getElementById('loginError').textContent='Contraseña incorrecta. Inténtalo de nuevo.';field.value='';field.focus();}
+ var form=document.getElementById('loginForm'),email=document.getElementById('loginEmail'),field=document.getElementById('loginPassword'),button=document.getElementById('loginButton'),error=document.getElementById('loginError');
+ function showSession(session){
+  window.lubAuthUser=session&&session.user?session.user:null;
+  if(window.lubAuthUser){document.body.classList.remove('locked');document.getElementById('loginScreen').style.display='none';document.dispatchEvent(new Event('lub-auth-ready'));}
+  else{document.body.classList.add('locked');document.getElementById('loginScreen').style.display='flex';}
+ }
+ if(!window.supabase||!window.supabase.createClient){error.textContent='No se pudo cargar Supabase. Recarga la página.';return;}
+ if(!window.sbClient){error.textContent='No se pudo inicializar la conexión con Supabase.';return;}
+ window.sbClient.auth.onAuthStateChange(function(_event,session){showSession(session);});
+ form.addEventListener('submit',async function(e){
+  e.preventDefault();error.textContent='';button.disabled=true;button.textContent='Ingresando…';
+  try{var result=await window.sbClient.auth.signInWithPassword({email:email.value.trim(),password:field.value});if(result.error)throw result.error;showSession(result.data.session);}
+  catch(ex){error.textContent='No se pudo iniciar sesión: '+(ex.message||'Verifica correo y contraseña.');}
+  finally{button.disabled=false;button.textContent='Ingresar';}
  });
+ window.sbClient.auth.getSession().then(function(result){if(result.error){error.textContent=result.error.message;return;}showSession(result.data.session);});
 })();
 </script>
 <main>
 <div id="home" class="screen on">
-<h1>Lubricantes</h1>
+<div style="display:flex;align-items:center;justify-content:space-between;gap:10px"><h1>Lubricantes</h1><button class="btn sec sm" id="logoutBtn" type="button">Cerrar sesión</button></div>
 <div id="hmsg"></div>
 <div class="menu">
 <button data-go="reg">Registro<small>Nuevo lubricante y etiqueta</small></button>
@@ -283,7 +296,7 @@ var localRevision=0;
 var syncMetaReady=false;
 
 async function cargarDesdeSupabase(){
-  if(!sb || syncingSupabase || savingSupabase) return;
+  if(!sb || !window.lubAuthUser || syncingSupabase || savingSupabase) return;
   syncingSupabase=true;
   var revisionInicial=localRevision;
   try{
@@ -332,7 +345,7 @@ async function cargarDesdeSupabase(){
 }
 
 async function guardarEnSupabase(){
-  if(!sb || !supabaseReady) return;
+  if(!sb || !window.lubAuthUser || !supabaseReady) return;
   savingSupabase=true;
   try{
     var tr=await sb.from('almacen_borrados').select('codigo,eliminado_en');
@@ -354,7 +367,7 @@ async function guardarEnSupabase(){
 }
 
 async function registrarBorradoMaterial(codigo,marca){
-  if(!sb)return;
+  if(!sb || !window.lubAuthUser)return;
   try{var r=await sb.from('almacen_borrados').upsert({codigo:String(codigo),eliminado_en:Number(marca||Date.now())},{onConflict:'codigo'});if(r.error)console.warn('No se pudo registrar borrado de material:',r.error.message)}catch(e){console.warn('Error registrando borrado:',e)}
 }
 function save(){
@@ -374,6 +387,7 @@ function save(){
 items=ld();
  
 var $=function(i){return document.getElementById(i)};
+if($('logoutBtn'))$('logoutBtn').addEventListener('click',async function(){if(sb){var out=await sb.auth.signOut();if(out.error)alert('No se pudo cerrar sesión: '+out.error.message);}});
 // El módulo de historial/auditoría fue retirado. Se eliminan los registros locales antiguos.
 try {
   ['lub_audit','lub_histE','lub_hist'].forEach(function(k){localStorage.removeItem(k)});
@@ -588,7 +602,7 @@ function svP(){
 }
  
 async function guardarPendienteSupabase(p){
-  if(!sb)return;
+  if(!sb || !window.lubAuthUser)return;
   try{
     var r=await sb
       .from('salidas_pendientes')
@@ -609,7 +623,7 @@ async function guardarPendienteSupabase(p){
 }
  
 async function eliminarPendienteSupabase(id){
-  if(!sb)return;
+  if(!sb || !window.lubAuthUser)return;
   try{
     var r=await sb
       .from('salidas_pendientes')
@@ -627,7 +641,7 @@ async function eliminarPendienteSupabase(id){
 }
  
 async function sincronizarPendientes(){
-  if(!sb)return;
+  if(!sb || !window.lubAuthUser)return;
   try{
     var r=await sb.from('salidas_pendientes').select('*').order('id',{ascending:false});
     if(r.error){console.error('Error cargando pendientes:',r.error);return;}
@@ -1167,15 +1181,21 @@ $('lsetE').innerHTML=setHtml();applySel();
 items.forEach(function(it){var mx=0;(it.lots||[]).forEach(function(l){if(l.num>mx)mx=l.num});it.seq=Math.max(it.seq||0,mx);(it.lots||[]).forEach(function(l){if(!l.num)l.num=++it.seq})});save();
 renderHome();
 
-// Sincronización inicial y actualización de datos compartidos entre dispositivos.
-cargarDesdeSupabase();
-window.addEventListener('focus',function(){cargarDesdeSupabase();sincronizarPendientes()});
+// Sincronización inicial y actualización entre dispositivos: solo después de autenticar.
+function iniciarSincronizacionAutenticada(){
+  if(!window.lubAuthUser)return;
+  cargarDesdeSupabase();
+  sincronizarPendientes();
+}
+document.addEventListener('lub-auth-ready',iniciarSincronizacionAutenticada);
+if(window.lubAuthUser) iniciarSincronizacionAutenticada();
+window.addEventListener('focus',function(){if(window.lubAuthUser){cargarDesdeSupabase();sincronizarPendientes()}});
 document.addEventListener('visibilitychange',function(){
-  if(document.visibilityState==='visible'){cargarDesdeSupabase();sincronizarPendientes()}
+  if(document.visibilityState==='visible'&&window.lubAuthUser){cargarDesdeSupabase();sincronizarPendientes()}
 });
-window.addEventListener('online',function(){cargarDesdeSupabase();sincronizarPendientes()});
+window.addEventListener('online',function(){if(window.lubAuthUser){cargarDesdeSupabase();sincronizarPendientes()}});
 setInterval(function(){
-  if(document.visibilityState==='visible'){cargarDesdeSupabase();sincronizarPendientes()}
+  if(document.visibilityState==='visible'&&window.lubAuthUser){cargarDesdeSupabase();sincronizarPendientes()}
 },4000);
 
 /* ---------- FUERA DE HORARIO ---------- */
