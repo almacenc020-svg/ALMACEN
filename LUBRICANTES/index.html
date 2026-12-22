@@ -113,6 +113,7 @@ img,svg{max-width:100%}
 <div id="home" class="screen on">
 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px"><h1>Lubricantes</h1><button class="btn sec sm" id="logoutBtn" type="button">Cerrar sesión</button></div>
 <div id="hmsg"></div>
+<div class="row" style="margin:10px 0 14px"><button class="btn" id="forceSyncBtn" type="button" style="width:100%">↻ Actualizar y sincronizar</button></div>
 <div class="menu">
 <button data-go="reg">Registro<small>Nuevo lubricante y etiqueta</small></button>
 <button data-go="in">Entrada<small>Escanear para sumar</small></button>
@@ -295,75 +296,121 @@ var supabaseSaveQueue=Promise.resolve();
 var localRevision=0;
 var syncMetaReady=false;
 
+function convertirFilaInventario(row){
+  var datos=row&&row.datos;
+  if(typeof datos==='string'){try{datos=JSON.parse(datos)}catch(e){datos=null}}
+  if(datos&&typeof datos==='object'&&datos.code){
+    datos=Object.assign({},datos);
+    datos._syncAt=Number(datos._syncAt||0);
+    return datos;
+  }
+  return {
+    code:String((row&& (row.codigo||row.code))||''),
+    name:String((row&& (row.nombre||row.name))||''),
+    months:Number((row&&(row.meses||row.months))||0),
+    stock:Number((row&&(row.cantidad||row.stock))||0),
+    lots:row&&row.lote?[{lot:row.lote,qty:Number(row.cantidad||row.stock||0),exp:row.caducidad||row.exp||'',date:row.fecha||row.date||''}]:[],
+    seq:0,
+    _syncAt:0
+  };
+}
+function fusionarInventarios(locales,remotos,tombs){
+  var mapa=new Map();
+  (remotos||[]).forEach(function(row){
+    var it=convertirFilaInventario(row);
+    if(it.code)mapa.set(String(it.code),it);
+  });
+  (locales||[]).forEach(function(it){
+    if(!it||!it.code)return;
+    var k=String(it.code),remoto=mapa.get(k);
+    if(!remoto||Number(it._syncAt||0)>=Number(remoto._syncAt||0))mapa.set(k,Object.assign({},it));
+  });
+  var salida=[];
+  mapa.forEach(function(it,k){
+    var borrado=Number(tombs&&tombs.get(k)||0);
+    if(!borrado||Number(it._syncAt||0)>borrado)salida.push(it);
+  });
+  salida.sort(function(a,b){return String(a.code).localeCompare(String(b.code),'es',{numeric:true})});
+  return salida;
+}
+async function leerBorradosSupabase(){
+  var r=await sb.from('almacen_borrados').select('codigo,eliminado_en');
+  if(r.error)throw r.error;
+  var m=new Map();
+  (r.data||[]).forEach(function(t){m.set(String(t.codigo),Number(t.eliminado_en||0))});
+  return m;
+}
+function guardarInventarioLocal(){
+  try{localStorage.setItem('lubs2',JSON.stringify(items))}catch(e){mem=items}
+  try{render()}catch(e){}
+  try{renderHome()}catch(e){}
+}
 async function cargarDesdeSupabase(){
-  if(!sb || !window.lubAuthUser || syncingSupabase || savingSupabase) return;
+  if(!sb||!window.lubAuthUser||syncingSupabase||savingSupabase)return;
   syncingSupabase=true;
   var revisionInicial=localRevision;
   try{
     var r=await sb.from('inventario').select('*').order('codigo');
-    if(r.error){ console.error('Error cargando Supabase:',r.error); return; }
-
+    if(r.error)throw r.error;
     var meta=await sb.from('almacen_sync_meta').select('id,inicializado').eq('id',1).maybeSingle();
-    var inicializado=!!(meta.data && meta.data.inicializado);
-    var tombsResult=await sb.from('almacen_borrados').select('codigo,eliminado_en');
-    var tombs=new Map();if(!tombsResult.error)(tombsResult.data||[]).forEach(function(t){tombs.set(String(t.codigo),Number(t.eliminado_en||0))});
+    if(meta.error)throw meta.error;
+    var tombs=await leerBorradosSupabase();
+    if(localRevision!==revisionInicial)return;
+    var locales=items.slice();
+    items=fusionarInventarios(locales,r.data||[],tombs);
     supabaseReady=true;
-    if(localRevision!==revisionInicial) return;
-
-    var nuevos=(r.data||[]).map(function(row){
-      var datos=row.datos;
-      if(typeof datos==='string'){try{datos=JSON.parse(datos)}catch(e){datos=null}}
-      if(datos && typeof datos==='object' && datos.code) return datos;
-      return {code:row.codigo||row.code||'',name:row.nombre||row.name||'',months:Number(row.meses||row.months||0),stock:Number(row.cantidad||row.stock||0),lots:row.lote?[{lot:row.lote,qty:Number(row.cantidad||row.stock||0),exp:row.caducidad||row.exp||'',date:row.fecha||row.date||''}]:[],seq:0};
-    }).filter(function(it){
-      if(!it.code)return false;
-      var deletedAt=tombs.get(String(it.code));
-      return !deletedAt || Number(it._syncAt||0)>deletedAt;
+    syncMetaReady=!!(meta.data&&meta.data.inicializado);
+    guardarInventarioLocal();
+    // No se vacía la copia local si la nube está vacía: se conserva y se intenta subir.
+    var nubePorCodigo=new Map();
+    (r.data||[]).forEach(function(row){var remoto=convertirFilaInventario(row);nubePorCodigo.set(String(remoto.code),remoto)});
+    var faltaSubir=items.some(function(it){
+      var remoto=nubePorCodigo.get(String(it.code));
+      return !remoto||Number(it._syncAt||0)>Number(remoto._syncAt||0);
     });
-
-    if(nuevos.length){
-      items=nuevos;
-      try{localStorage.setItem('lubs2',JSON.stringify(items))}catch(e){mem=items}
-      try{render()}catch(e){}
-      try{renderHome()}catch(e){}
-      if(!inicializado && meta.data){await sb.from('almacen_sync_meta').update({inicializado:true}).eq('id',1)}
-    }else if(!inicializado && items.length){
-      // Primera sincronización: si la tabla cloud está vacía, conservar una sola vez los datos locales existentes.
-      await sb.from('inventario').upsert(items.map(function(it){return {codigo:it.code,nombre:it.name||'',cantidad:Number(it.stock||0),datos:it}}),{onConflict:'codigo'});
-      await sb.from('almacen_sync_meta').update({inicializado:true}).eq('id',1);
-    }else{
-      // Si ya se inicializó y la nube está vacía, el borrado es real: limpiar también la copia local.
-      items=[];
-      try{localStorage.setItem('lubs2','[]')}catch(e){mem=[]}
-      try{render()}catch(e){}
-      try{renderHome()}catch(e){}
-      if(meta.data && !inicializado) await sb.from('almacen_sync_meta').update({inicializado:true}).eq('id',1);
+    if(faltaSubir||!syncMetaReady)await guardarEnSupabase();
+    if(meta.data&&!syncMetaReady){
+      var mr=await sb.from('almacen_sync_meta').update({inicializado:true}).eq('id',1);
+      if(mr.error)console.warn('No se pudo marcar inventario inicializado:',mr.error.message);
+      else syncMetaReady=true;
     }
-    syncMetaReady=true;
   }catch(e){console.error('Error conectando con Supabase:',e)}
   finally{syncingSupabase=false}
 }
-
 async function guardarEnSupabase(){
-  if(!sb || !window.lubAuthUser || !supabaseReady) return;
+  if(!sb||!window.lubAuthUser||!supabaseReady)return;
   savingSupabase=true;
   try{
-    var tr=await sb.from('almacen_borrados').select('codigo,eliminado_en');
-    if(tr.error){console.error('No se pudieron consultar borrados:',tr.error);return;}
-    var tombs=new Map();(tr.data||[]).forEach(function(t){tombs.set(String(t.codigo),Number(t.eliminado_en||0))});
-    var permitidos=[];
-    items.forEach(function(it){var at=tombs.get(String(it.code));if(!at||Number(it._syncAt||0)>at)permitidos.push(it)});
-    if(permitidos.length!==items.length){items=permitidos;try{localStorage.setItem('lubs2',JSON.stringify(items))}catch(e){}try{render()}catch(e){}try{renderHome()}catch(e){}}
-    var filas=items.map(function(it){return {codigo:it.code,nombre:it.name||'',cantidad:Number(it.stock||0),datos:it}});
-    if(filas.length){var r=await sb.from('inventario').upsert(filas,{onConflict:'codigo'});if(r.error){console.error('Error guardando en Supabase:',r.error);return;}}
-    // Si se volvió a crear explícitamente un código después de borrarlo, quitar su marca de borrado.
-    for(var j=0;j<items.length;j++){var c=String(items[j].code),at=tombs.get(c);if(at&&Number(items[j]._syncAt||0)>at){var cr=await sb.from('almacen_borrados').delete().eq('codigo',c);if(cr.error)console.warn('No se pudo limpiar marca de borrado:',cr.error.message)}}
-    var actual=await sb.from('inventario').select('codigo');
-    if(actual.error){console.error('No se pudieron revisar los borrados:',actual.error);return;}
-    var codigos=new Set(items.map(function(it){return String(it.code)}));
-    for(var i=0;i<(actual.data||[]).length;i++){var codigo=String(actual.data[i].codigo);if(!codigos.has(codigo)){var dr=await sb.from('inventario').delete().eq('codigo',codigo);if(dr.error)console.error('No se pudo eliminar '+codigo+' de Supabase:',dr.error)}}
-    if(!syncMetaReady) await sb.from('almacen_sync_meta').update({inicializado:true}).eq('id',1);
-  }catch(e){console.error('Error guardando en Supabase:',e)}
+    // Antes de escribir, se vuelve a leer la nube para no sobrescribir cambios de otro dispositivo.
+    var remoto=await sb.from('inventario').select('*');
+    if(remoto.error)throw remoto.error;
+    var tombs=await leerBorradosSupabase();
+    var fusionado=fusionarInventarios(items,remoto.data||[],tombs);
+    items=fusionado;
+    guardarInventarioLocal();
+    var filas=items.map(function(it){
+      return {codigo:it.code,nombre:it.name||'',cantidad:Number(it.stock||0),datos:it};
+    });
+    if(filas.length){
+      var wr=await sb.from('inventario').upsert(filas,{onConflict:'codigo'});
+      if(wr.error)throw wr.error;
+    }
+    // Los borrados se aplican únicamente mediante marcas explícitas; nunca por ausencia local.
+    for(var j=0;j<(remoto.data||[]).length;j++){
+      var row=remoto.data[j],codigo=String(row.codigo||row.code||''),marca=Number(tombs.get(codigo)||0);
+      var item=items.find(function(it){return String(it.code)===codigo});
+      if(marca&&(!item||Number(item._syncAt||0)<=marca)){
+        var dr=await sb.from('inventario').delete().eq('codigo',codigo);
+        if(dr.error)throw dr.error;
+      }
+    }
+    if(!syncMetaReady){
+      var mr=await sb.from('almacen_sync_meta').update({inicializado:true}).eq('id',1);
+      if(mr.error)console.warn('No se pudo actualizar metadato de inventario:',mr.error.message);
+      else syncMetaReady=true;
+    }
+  }catch(e){console.error('Error guardando en Supabase:',e);throw e}
+  finally{savingSupabase=false}
 }
 
 async function registrarBorradoMaterial(codigo,marca){
@@ -381,8 +428,30 @@ function save(){
   prev.forEach(function(it){if(!currentCodes.has(String(it.code)))tareas.push(registrarBorradoMaterial(it.code,now))});
   auditInventoryDiff(prev,items);
   try{localStorage.setItem('lubs2',JSON.stringify(items))}catch(e){mem=items}
-  supabaseSaveQueue=supabaseSaveQueue.then(function(){return Promise.all(tareas)}).then(function(){return guardarEnSupabase()}).catch(function(e){console.error('Error en cola de sincronización:',e)});
+  supabaseSaveQueue=supabaseSaveQueue.catch(function(){}).then(function(){return Promise.all(tareas)}).then(function(){return guardarEnSupabase()}).catch(function(e){console.error('Error en cola de sincronización:',e)});
 }
+
+// Sincronización manual: guarda la copia local, espera la cola y vuelve a leer la nube.
+var forceSyncButton=document.getElementById('forceSyncBtn');
+if(forceSyncButton)forceSyncButton.addEventListener('click',async function(){
+  var btn=forceSyncButton,original='↻ Actualizar y sincronizar';
+  if(!sb||!window.lubAuthUser){msg('hmsg','Inicia sesión y verifica tu conexión para sincronizar.',false);return}
+  btn.disabled=true;btn.textContent='Sincronizando…';
+  try{
+    // Encola primero cualquier cambio local pendiente y espera a que termine.
+    save();
+    await supabaseSaveQueue;
+    // Fuerza una escritura completa y después una lectura nueva desde Supabase.
+    await guardarEnSupabase();
+    await cargarDesdeSupabase();
+    var check=await sb.from('inventario').select('codigo',{count:'exact',head:true});
+    if(check.error)throw check.error;
+    msg('hmsg','✓ Sincronización terminada. La nube respondió correctamente ('+(check.count==null?'inventario consultado':check.count+' materiales')+'). Los demás dispositivos verán los cambios al sincronizar.',true);
+  }catch(e){
+    console.error('Error en actualización manual:',e);
+    msg('hmsg','No se pudo completar la sincronización: '+(e&&e.message?e.message:'Error de conexión o permisos de Supabase')+'. Tus datos locales se conservaron; revisa la conexión y vuelve a intentarlo.',false);
+  }finally{btn.disabled=false;btn.textContent=original}
+});
  
 items=ld();
  
@@ -652,14 +721,14 @@ async function sincronizarPendientes(){
       await sb.from('almacen_sync_meta').update({pendientes_inicializado:true}).eq('id',1);
       return;
     }
-    if(r.data && r.data.length){
-      pend=r.data.map(function(row){return {id:Number(row.id),date:row.fecha,rows:row.filas}});
-      await sb.from('almacen_sync_meta').update({pendientes_inicializado:true}).eq('id',1);
-    }else{
-      // Una vez inicializada, una tabla vacía significa que se quitaron todas las pendientes.
-      pend=[];
-      await sb.from('almacen_sync_meta').update({pendientes_inicializado:true}).eq('id',1);
-    }
+    var mapaPend=new Map();
+    (r.data||[]).forEach(function(row){mapaPend.set(Number(row.id),{id:Number(row.id),date:row.fecha,rows:row.filas})});
+    (pend||[]).forEach(function(p){if(!mapaPend.has(Number(p.id)))mapaPend.set(Number(p.id),p)});
+    pend=Array.from(mapaPend.values()).sort(function(a,b){return Number(b.id)-Number(a.id)});
+    // Subir pendientes que existían solo en este navegador.
+    var idsNube=new Set((r.data||[]).map(function(row){return Number(row.id)}));
+    for(var j=0;j<pend.length;j++){if(!idsNube.has(Number(pend[j].id)))await guardarPendienteSupabase(pend[j])}
+    await sb.from('almacen_sync_meta').update({pendientes_inicializado:true}).eq('id',1);
     try{localStorage.setItem('lubs_pend',JSON.stringify(pend));renderHome()}catch(e){}
   }catch(e){console.error('Error sincronizando pendientes:',e)}
 }
