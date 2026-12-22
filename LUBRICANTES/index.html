@@ -314,6 +314,19 @@ function convertirFilaInventario(row){
     _syncAt:0
   };
 }
+// Mantiene la existencia total alineada con el detalle de lotes.
+function recalcularStockDesdeLotes(it){
+  if(!it || !Array.isArray(it.lots)) return it;
+  if(it.lots.length){
+    it.stock=it.lots.reduce(function(total,l){
+      var q=Number(l&&l.qty);
+      return total+(Number.isFinite(q)&&q>0?q:0);
+    },0);
+  }else{
+    it.stock=Math.max(0,Number(it.stock)||0);
+  }
+  return it;
+}
 function fusionarInventarios(locales,remotos,tombs){
   var mapa=new Map();
   (remotos||[]).forEach(function(row){
@@ -328,7 +341,13 @@ function fusionarInventarios(locales,remotos,tombs){
   var salida=[];
   mapa.forEach(function(it,k){
     var borrado=Number(tombs&&tombs.get(k)||0);
-    if(!borrado||Number(it._syncAt||0)>borrado)salida.push(it);
+    if(!borrado||Number(it._syncAt||0)>borrado){
+      var stockAntes=Number(it.stock||0);
+      recalcularStockDesdeLotes(it);
+      // Si el total guardado no coincide con los lotes, marca la corrección para subirla.
+      if(Number(it.stock||0)!==stockAntes)it._syncAt=Date.now();
+      salida.push(it);
+    }
   });
   salida.sort(function(a,b){return String(a.code).localeCompare(String(b.code),'es',{numeric:true})});
   return salida;
@@ -527,28 +546,39 @@ return {code:c?c[1].trim():'',lot:l?l[1].trim():'',num:n?parseInt(n[1],10):0,exp
 function scanSave(raw){
 if(nTot>0){msg('emsg','Hay una entrada en curso. Pulsa Terminar aquí para poder escanear etiquetas.',false);return}
 var L=parseLabel(raw),it=find(L.code);
+if(!L.code||!L.lot){msg('emsg','La etiqueta no contiene el código y el número de lote necesarios. Escanea el QR de una etiqueta de tambo de Lubricantes.',false);return}
 if(!it){$('estep').hidden=true;msg('emsg','Código no registrado: '+esc(L.code)+'. Regístralo primero en Registro.',false);return}
-it.lots=it.lots||[];
+it.lots=Array.isArray(it.lots)?it.lots:[];
 var noexp=!L.exp,dArr=(noexp&&L.arr)?L.arr:today();
-var ent=it.lots.filter(function(l){return String(l.lot).toUpperCase()===L.lot&&(l.exp||'')===(L.exp||'')&&(!L.num||l.num===L.num)})[0],created=false;
-if(ent){ent.qty+=1}
-else{var num=L.num||nextNum(it);if(L.num&&L.num>(it.seq||0))it.seq=L.num;
-if(it.lots.some(function(l){return l.num===num}))num=nextNum(it);
-ent={lot:L.lot,qty:1,date:dArr,exp:L.exp,noexp:noexp,num:num};
-var pl=LAY;LAY=fmtOf(it);ent.lab=lblLot(it,{lot:ent.lot,exp:ent.exp,num:ent.num,date:ent.date,noexp:ent.noexp});LAY=pl;
-it.lots.push(ent);created=true}
-it.stock+=1;
-
-
+// Cada lectura válida del QR representa exactamente un tambo de entrada.
+var ent=it.lots.filter(function(l){
+return String(l.lot||'').trim().toUpperCase()===String(L.lot).trim().toUpperCase()
+&&(l.exp||'')===(L.exp||'')
+&&(!L.num||Number(l.num)===Number(L.num))
+&&(!noexp||!L.arr||l.date===L.arr);
+})[0],created=false;
+if(ent){ent.qty=Math.max(0,Number(ent.qty)||0)+1}
+else{
+var num=L.num||nextNum(it);
+if(L.num&&Number(L.num)>(it.seq||0))it.seq=Number(L.num);
+if(it.lots.some(function(l){return Number(l.num)===Number(num)}))num=nextNum(it);
+ent={lot:String(L.lot).trim(),qty:1,date:dArr,exp:L.exp||'',noexp:noexp,num:num};
+var pl=LAY;LAY=fmtOf(it);
+ent.lab=lblLot(it,{lot:ent.lot,exp:ent.exp,num:ent.num,date:ent.date,noexp:ent.noexp});
+LAY=pl;
+it.lots.push(ent);created=true;
+}
+recalcularStockDesdeLotes(it);
 save();
 lastScan={code:it.code,ent:ent,created:created};
 $('estep').hidden=true;$('ecode').value='';
-$('emsg').innerHTML='<div class="msg">✓ Etiqueta escaneada: +1 tambo de '+esc(it.name)+' · lote '+esc(ent.lot)+' (n.º '+ent.num+(ent.exp?' · caduca '+fdate(ent.exp):' · sin caducidad')+'). Total de este lote: '+ent.qty+'. Stock del material: '+it.stock+'.</div><div class="row"><button class="btn sec sm" id="eundo">Deshacer este escaneo</button></div>';
+$('emsg').innerHTML='<div class="msg">✓ Escaneo de entrada registrado: +1 tambo de '+esc(it.name)+' · lote '+esc(ent.lot)+' (n.º '+ent.num+(ent.exp?' · caduca '+fdate(ent.exp):' · sin caducidad')+'). Total de este lote: '+ent.qty+'. Existencia total: '+it.stock+'.</div><div class="row"><button class="btn sec sm" id="eundo">Deshacer este escaneo</button></div>';
 $('ecode').focus()}
 $('emsg').onclick=function(e){if(e.target.id!=='eundo'||!lastScan)return;
 var ls=lastScan,it=find(ls.code);lastScan=null;if(!it)return;
 ls.ent.qty-=1;it.stock-=1;
 if(ls.ent.qty<=0)it.lots=(it.lots||[]).filter(function(l){return l!==ls.ent});
+recalcularStockDesdeLotes(it);
 
 save();msg('emsg','Escaneo deshecho.',true);};
 function buscarE(raw){
@@ -612,7 +642,9 @@ rows.forEach(function(r){var ex=curE.lots.filter(function(x){return x.lot.toUppe
 var num=ex?(ex.num||(ex.num=nextNum(curE))):nextNum(curE);r.num=num;
 var lab=lblLot(curE,{lot:r.lot,exp:r.exp,num:num,date:r.date,noexp:r.noexp});
 if(ex){ex.qty+=r.qty;ex.lab=lab}else curE.lots.push({lot:r.lot,qty:r.qty,date:r.date,exp:r.exp,noexp:r.noexp,num:num,lab:lab});total+=r.qty});
-curE.stock+=total;save();
+curE.stock+=total;
+recalcularStockDesdeLotes(curE);
+save();
 var name=curE.name,stock=curE.stock,det=rows.map(function(r){return esc(r.lot)+' (n.º '+r.num+')'+(r.exp?' caduca el '+fdate(r.exp):(r.noexp?' (sin caducidad, llegó el '+fdate(r.date)+')':''))}).join('; ');
 ses.push(det);sesTot+=total;
 if(curLot<nTot){var done=curLot;curLot++;
@@ -1116,7 +1148,7 @@ var h='<tr><th>Código</th><th>Nombre</th><th>Caduca en</th><th>Cantidad total</
 if(!items.length)h+='<tr><td colspan="4">Aún no hay lubricantes registrados.</td></tr>';else if(!list.length)h+='<tr><td colspan="4">Sin resultados para esa búsqueda.</td></tr>';
 list.sort(function(a,b){return a.code<b.code?-1:1}).forEach(function(i){
 var op=!!openSet[i.code],c=esc(i.code);
-h+='<tr class="rowm" data-c="'+c+'" style="cursor:pointer"><td>'+(op?'▾ ':'▸ ')+c+'</td><td>'+esc(i.name)+'</td><td>'+(i.months?i.months+' meses':'—')+'</td><td><b>'+i.stock+'</b></td></tr>';
+h+='<tr class="rowm" data-c="'+c+'" style="cursor:pointer"><td>'+(op?'▾ ':'▸ ')+c+'</td><td>'+esc(i.name)+'</td><td>'+(i.months?i.months+' meses':'—')+'</td><td><b>'+(Array.isArray(i.lots)&&i.lots.length?i.lots.reduce(function(a,l){return a+Math.max(0,Number(l.qty)||0)},0):Number(i.stock||0))+'</b></td></tr>';
 if(op){var lots=(i.lots||[]).map(function(l,ix){return {l:l,ix:ix}}).sort(function(a,b){return (a.l.exp||'9999')<(b.l.exp||'9999')?-1:1});
 var d='<div class="wrap"><table><tr><th>N.º</th><th>Lote</th><th>Cantidad</th><th>Llegada</th><th>Caduca</th><th>Etiqueta</th></tr>';
 if(!lots.length)d+='<tr><td colspan="6">'+(i.stock>0?'Sin desglose por lote (existencia de registros anteriores).':'Sin lotes registrados.')+'</td></tr>';
